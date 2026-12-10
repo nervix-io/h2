@@ -236,6 +236,98 @@ async fn too_many_empty_data_frames_sends_goaway() {
 }
 
 #[tokio::test]
+async fn configured_empty_data_frame_limit_on_client_sends_goaway() {
+    h2_support::trace_init!();
+
+    let (io, mut srv) = mock::new();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://http2.akamai.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+
+        // The stream's allowance, then the configured 3, then one more.
+        for _ in 0..5 {
+            srv.send_frame(frames::data(1, "")).await;
+        }
+
+        srv.recv_frame(frames::go_away(0).calm().data("too_many_data_frames"))
+            .await;
+    };
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::Builder::new()
+            .max_empty_data_frames(3)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .uri("https://http2.akamai.com/")
+            .body(())
+            .unwrap();
+
+        let response = client.send_request(request, true).unwrap().0;
+        let response = h2.drive(response).await.unwrap();
+        let _body = response.into_body();
+        let err = h2.await.unwrap_err();
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+    };
+
+    join(mock, h2).await;
+}
+
+#[tokio::test]
+async fn configured_empty_data_frame_limit_on_server_sends_goaway() {
+    h2_support::trace_init!();
+
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        client
+            .send_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+
+        // The stream's allowance, then the configured 3, then one more.
+        for _ in 0..5 {
+            client.send_frame(frames::data(1, "")).await;
+        }
+
+        client
+            .recv_frame(frames::go_away(1).calm().data("too_many_data_frames"))
+            .await;
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .max_empty_data_frames(3)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+
+        // The GOAWAY may come before or after the request is accepted.
+        let mut accepted = Vec::new();
+        let err = loop {
+            match srv.next().await {
+                Some(Ok(request)) => accepted.push(request),
+                Some(Err(err)) => break err,
+                None => panic!("the connection ended without an error"),
+            }
+        };
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+    };
+
+    join(client, srv).await;
+}
+
+#[tokio::test]
 async fn too_many_padded_empty_data_frames_sends_goaway() {
     h2_support::trace_init!();
 

@@ -263,6 +263,11 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+    /// Maximum number of empty DATA frames without END_STREAM, beyond each
+    /// stream's allowance, accepted over the lifetime of the connection.
+    ///
+    /// When this gets exceeded, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
+    max_recv_empty_data_frames: usize,
 }
 
 /// Send a response back to the client
@@ -663,6 +668,7 @@ impl Builder {
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            max_recv_empty_data_frames: proto::MAX_RECV_EMPTY_DATA_FRAMES,
         }
     }
 
@@ -1072,6 +1078,24 @@ impl Builder {
     /// updates the permitted framing overhead.
     pub fn data_frame_budget(&mut self, budget: usize) -> &mut Self {
         self.data_frame_budget = proto::DataFrameBudget::Configured(budget);
+        self
+    }
+
+    /// Sets the maximum number of empty DATA frames without END_STREAM the
+    /// peer may send over the lifetime of the connection.
+    ///
+    /// An empty DATA frame without END_STREAM carries nothing for the HTTP
+    /// message, so a flood of them only costs the receiver work. Each stream
+    /// starts with an allowance for one such frame, restored when it receives
+    /// nonempty DATA for delivery; every other empty frame counts toward this
+    /// connection-wide limit, and large DATA frames do not restore it.
+    ///
+    /// When the limit is exceeded, the connection is closed with
+    /// `ENHANCE_YOUR_CALM`.
+    ///
+    /// The default value is currently 100, but could change.
+    pub fn max_empty_data_frames(&mut self, max: usize) -> &mut Self {
+        self.max_recv_empty_data_frames = max;
         self
     }
 
@@ -1541,6 +1565,7 @@ where
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
+                            max_recv_empty_data_frames: self.builder.max_recv_empty_data_frames,
                         },
                     );
 
