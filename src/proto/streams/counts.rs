@@ -86,6 +86,10 @@ pub(super) struct Counts {
     /// Number of empty, non-final DATA frames received over the lifetime of
     /// the connection.
     num_recv_empty_data_frames: usize,
+
+    /// Maximum number of empty, non-final DATA frames received over the
+    /// lifetime of the connection.
+    max_recv_empty_data_frames: usize,
 }
 
 impl Counts {
@@ -106,6 +110,7 @@ impl Counts {
             data_frame_budget: Budget::new(config.data_frame_budget.resolve(None)),
             data_frame_budget_is_auto: config.data_frame_budget.is_auto(),
             num_recv_empty_data_frames: 0,
+            max_recv_empty_data_frames: config.max_recv_empty_data_frames,
         }
     }
 
@@ -123,7 +128,7 @@ impl Counts {
                 .num_recv_empty_data_frames
                 .checked_add(1)
                 .ok_or(BudgetExhausted)?;
-            if self.num_recv_empty_data_frames > MAX_RECV_EMPTY_DATA_FRAMES {
+            if self.num_recv_empty_data_frames > self.max_recv_empty_data_frames {
                 return Err(BudgetExhausted);
             }
             Ok(())
@@ -384,6 +389,7 @@ mod tests {
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+            max_recv_empty_data_frames: MAX_RECV_EMPTY_DATA_FRAMES,
         }
     }
 
@@ -496,6 +502,22 @@ mod tests {
             counts
                 .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 2)
                 .unwrap();
+        }
+        assert!(counts.record_data_frame(0).is_err());
+    }
+
+    #[test]
+    fn configured_empty_data_frame_limit_replaces_the_default() {
+        let mut counts = Counts::new(
+            peer::Dyn::Server,
+            &Config {
+                max_recv_empty_data_frames: 3,
+                ..counts_config()
+            },
+        );
+
+        for _ in 0..3 {
+            counts.record_data_frame(0).unwrap();
         }
         assert!(counts.record_data_frame(0).is_err());
     }

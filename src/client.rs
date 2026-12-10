@@ -348,6 +348,11 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+    /// Maximum number of empty DATA frames without END_STREAM, beyond each
+    /// stream's allowance, accepted over the lifetime of the connection.
+    ///
+    /// When this gets exceeded, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
+    max_recv_empty_data_frames: usize,
 }
 
 #[derive(Debug)]
@@ -669,6 +674,7 @@ impl Builder {
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            max_recv_empty_data_frames: proto::MAX_RECV_EMPTY_DATA_FRAMES,
         }
     }
 
@@ -1181,6 +1187,24 @@ impl Builder {
         self
     }
 
+    /// Sets the maximum number of empty DATA frames without END_STREAM the
+    /// peer may send over the lifetime of the connection.
+    ///
+    /// An empty DATA frame without END_STREAM carries nothing for the HTTP
+    /// message, so a flood of them only costs the receiver work. Each stream
+    /// starts with an allowance for one such frame, restored when it receives
+    /// nonempty DATA for delivery; every other empty frame counts toward this
+    /// connection-wide limit, and large DATA frames do not restore it.
+    ///
+    /// When the limit is exceeded, the connection is closed with
+    /// `ENHANCE_YOUR_CALM`.
+    ///
+    /// The default value is currently 100, but could change.
+    pub fn max_empty_data_frames(&mut self, max: usize) -> &mut Self {
+        self.max_recv_empty_data_frames = max;
+        self
+    }
+
     /// Sets the first stream ID to something other than 1.
     #[cfg(feature = "unstable")]
     pub fn initial_stream_id(&mut self, stream_id: u32) -> &mut Self {
@@ -1372,6 +1396,7 @@ where
                 local_error_reset_streams_max: builder.local_max_error_reset_streams,
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
+                max_recv_empty_data_frames: builder.max_recv_empty_data_frames,
             },
         );
         let send_request = SendRequest {

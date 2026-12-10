@@ -81,6 +81,10 @@ pub struct Config {
 
     /// Connection-level budget policy for DATA framing overhead.
     pub(crate) data_frame_budget: DataFrameBudget,
+
+    /// Maximum number of empty DATA frames without END_STREAM, beyond each
+    /// stream's allowance, received over the lifetime of the connection.
+    pub max_recv_empty_data_frames: usize,
 }
 
 trait DebugStructExt<'a, 'b> {
