@@ -51,6 +51,10 @@ fn main() {
 }
 ```
 
+Enable the `tokio-time` feature to measure how long locally reset streams are retained using Tokio's
+clock. This lets a paused runtime advance that retention period in tests. The default uses the
+system's monotonic clock.
+
 ## FAQ
 
 **Is this an embedded Java SQL database engine?**
