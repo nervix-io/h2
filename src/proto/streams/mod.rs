@@ -30,6 +30,10 @@ use crate::proto::*;
 
 use bytes::Bytes;
 use std::time::Duration;
+#[cfg(not(feature = "tokio-time"))]
+use std::time::Instant;
+#[cfg(feature = "tokio-time")]
+use tokio::time::Instant;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum BufferStatus {
