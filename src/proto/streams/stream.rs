@@ -4,7 +4,6 @@ use super::*;
 
 use std::fmt;
 use std::task::{Context, Waker};
-use std::time::Instant;
 
 /// Tracks Stream related state
 ///

@@ -8,7 +8,6 @@ use http::{HeaderMap, Request, Response};
 use std::cmp::Ordering;
 use std::io;
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
 
 #[derive(Debug)]
 pub(super) struct Recv {
@@ -1272,6 +1271,50 @@ impl Recv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_retention_reads_the_selected_clock() {
+        let retention = Duration::from_secs(60);
+        let config = Config {
+            initial_max_send_streams: 0,
+            local_max_buffer_size: 0,
+            local_next_stream_id: 2.into(),
+            local_push_enabled: false,
+            extended_connect_protocol_enabled: false,
+            local_reset_duration: retention,
+            local_reset_max: 1,
+            remote_reset_max: 0,
+            remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
+            remote_max_initiated: None,
+            local_max_error_reset_streams: None,
+            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+        };
+        let mut recv = Recv::new(peer::Dyn::Server, &config);
+        let mut store = Store::new();
+        let mut counts = Counts::new(peer::Dyn::Server, &config);
+        let id = StreamId::from(1);
+        {
+            let mut stream = store.insert(id, Stream::new(id, 0, DEFAULT_INITIAL_WINDOW_SIZE));
+            stream
+                .state
+                .set_reset(id, Reason::CANCEL, proto::Initiator::User);
+            recv.enqueue_reset_expiration(&mut stream, &mut counts);
+        }
+        assert!(!counts.can_inc_num_reset_streams());
+
+        tokio::time::advance(retention).await;
+        recv.clear_expired_reset_streams(&mut store, &mut counts);
+        assert!(store.find_mut(&id).is_some());
+
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        recv.clear_expired_reset_streams(&mut store, &mut counts);
+        assert_eq!(store.find_mut(&id).is_none(), cfg!(feature = "tokio-time"));
+        assert_eq!(
+            counts.can_inc_num_reset_streams(),
+            cfg!(feature = "tokio-time")
+        );
+        recv.clear_all_reset_streams(&mut store, &mut counts);
+    }
 
     #[test]
     fn clear_recv_buffer_caps_capacity_before_overflow() {
