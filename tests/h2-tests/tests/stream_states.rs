@@ -422,6 +422,43 @@ async fn too_many_small_data_frames_sends_goaway() {
 }
 
 #[tokio::test]
+async fn discarded_small_data_frame_does_not_use_budget() {
+    h2_support::trace_init!();
+
+    let (io, mut srv) = mock::new();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        srv.recv_frame(frames::reset(1).cancel()).await;
+        srv.send_frame(frames::data(1, "a")).await;
+        srv.ping_pong([1; 8]).await;
+    };
+
+    let h2 = async move {
+        // No budget is needed for DATA that never enters the receive buffer.
+        let (mut client, mut h2) = client::Builder::new()
+            .data_frame_budget(0)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let response = h2.drive(client.get("https://example.com/")).await.unwrap();
+        drop(response);
+        h2.await.unwrap();
+        drop(client);
+    };
+
+    join(mock, h2).await;
+}
+
+#[tokio::test]
 async fn many_small_final_data_frames_do_not_exhaust_budget() {
     h2_support::trace_init!();
 
@@ -539,6 +576,141 @@ async fn dropping_buffered_data_frames_releases_budget() {
 
         tokio::spawn(requests);
         h2.await.unwrap();
+    };
+
+    join(mock, h2).await;
+}
+
+/// One-byte DATA frames sent on a stream whose frames the receiver discards. Each would cost 255
+/// bytes of a budget that charged it, so together they would exhaust `DISCARDING_RECEIVER_BUDGET`
+/// many times over.
+const DISCARDED_FRAMES: usize = 1_000;
+
+/// The DATA frame budget of a receiver that discards frames: three one-byte frames held unread
+/// fit in it, and a fourth does not.
+const DISCARDING_RECEIVER_BUDGET: usize = 1_000;
+
+#[tokio::test]
+async fn small_data_frames_after_the_request_body_is_dropped_do_not_use_budget() {
+    h2_support::trace_init!();
+
+    let (io, mut client) = mock::new();
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        client
+            .send_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+
+        // The server stopped reading the request, but the stream stays open for its response.
+        dropped_rx.await.unwrap();
+        for _ in 0..DISCARDED_FRAMES {
+            client.send_frame(frames::data(1, "a")).await;
+        }
+        client.ping_pong([1; 8]).await;
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .data_frame_budget(DISCARDING_RECEIVER_BUDGET)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+        let (request, _respond) = srv.next().await.unwrap().unwrap();
+        drop(request.into_body());
+        dropped_tx.send(()).unwrap();
+        let end = srv.next().await.map(|next| next.map(|_| ()));
+        assert!(
+            end.is_none(),
+            "the connection ends at the client's EOF, not with {:?}",
+            end
+        );
+    };
+
+    join(client, srv).await;
+}
+
+#[tokio::test]
+async fn small_data_frames_after_the_server_resets_the_request_do_not_use_budget() {
+    h2_support::trace_init!();
+
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        client
+            .send_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+        client.recv_frame(frames::reset(1).cancel()).await;
+
+        // DATA sent before the reset arrived is ignored while the stream is remembered.
+        for _ in 0..DISCARDED_FRAMES {
+            client.send_frame(frames::data(1, "a")).await;
+        }
+        client.ping_pong([1; 8]).await;
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .data_frame_budget(DISCARDING_RECEIVER_BUDGET)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+        let (_request, mut respond) = srv.next().await.unwrap().unwrap();
+        respond.send_reset(Reason::CANCEL);
+        let end = srv.next().await.map(|next| next.map(|_| ()));
+        assert!(
+            end.is_none(),
+            "the connection ends at the client's EOF, not with {:?}",
+            end
+        );
+    };
+
+    join(client, srv).await;
+}
+
+#[tokio::test]
+async fn small_data_frames_after_the_response_body_is_dropped_do_not_use_budget() {
+    h2_support::trace_init!();
+
+    let (io, mut srv) = mock::new();
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+
+        // The client stopped reading the response, but the stream stays open for its request.
+        dropped_rx.await.unwrap();
+        for _ in 0..DISCARDED_FRAMES {
+            srv.send_frame(frames::data(1, "a")).await;
+        }
+        srv.ping_pong([1; 8]).await;
+    };
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::Builder::new()
+            .data_frame_budget(DISCARDING_RECEIVER_BUDGET)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/")
+            .body(())
+            .unwrap();
+        let (response, _request_body) = client.send_request(request, false).unwrap();
+        let response = h2.drive(response).await.unwrap();
+        drop(response.into_body());
+        dropped_tx.send(()).unwrap();
+        h2.await.unwrap();
+        drop(client);
     };
 
     join(mock, h2).await;
